@@ -1,0 +1,201 @@
+import { useEffect, useRef, useState } from 'react';
+
+const ENQUIRIES_KEY = 'm9_synced_enquiries';
+const ORDERS_KEY = 'm9_synced_orders';
+const WISHLIST_KEY = 'm9_synced_wishlist';
+const CART_COUNT_KEY = 'm9_synced_cart_count';
+const SESSION_KEY = 'm9_customer_session';
+
+function safeReadJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function fetchAdminSyncState() {
+  const endpoints = ['/api/admin/sync'];
+  if (
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  ) {
+    endpoints.push('http://localhost:4101/api/admin/sync');
+  }
+
+  for (const ep of endpoints) {
+    try {
+      const res = await fetch(ep, { headers: { accept: 'application/json' } });
+      if (res.ok) {
+        return await res.json();
+      }
+    } catch {
+      // Try next endpoint
+    }
+  }
+  return null;
+}
+
+function mapAdminOrdersToCustomerData(adminOrders) {
+  const serverEnquiries = [];
+  const serverOrders = [];
+
+  for (const ord of adminOrders || []) {
+    if (!ord) continue;
+    const isProductOrder =
+      ord.syncedFrom === 'products' ||
+      ord.enquiryDetails?.source === 'Media to Products Store';
+    const isEventBooking =
+      ord.syncedFrom === 'm9-booking' ||
+      ord.syncedFrom === 'service' ||
+      ord.enquiryDetails?.source === 'Book Any Event Website';
+
+    if (isProductOrder) {
+      const id = ord.orderId || ord.id;
+      const rmName = ord.assignedRm?.name;
+      serverOrders.push({
+        id,
+        title: ord.eventType || 'Photo Keepsake Order',
+        date: ord.eventDate || 'Ordered Today',
+        specs: ord.notes || ord.enquiryDetails?.selectedServices?.join(', ') || 'Handcrafted Photo Keepsake',
+        status: rmName
+          ? `${ord.status || 'Order placed'} · RM: ${rmName}`
+          : ord.status === 'New'
+          ? 'Order placed'
+          : ord.status || 'Order placed',
+        badgeClass:
+          ord.status === 'Completed'
+            ? 'bg-success-tint text-on-success-tint'
+            : 'bg-accent-tint text-on-accent-tint',
+        amount: ord.budget || ord.payment?.totalAmount || '₹2,668',
+        estimatedDelivery: 'In 7–10 business days',
+        courier: 'BlueDart Express (Scheduled)',
+        trackingId: 'Pending Dispatch',
+        currentStageIndex: ord.status === 'Completed' ? 9 : ord.status === 'In Progress' ? 4 : 1,
+        img: './images/thumb-album.jpg',
+        syncedFrom: 'products',
+      });
+    } else if (isEventBooking) {
+      const id = ord.linkedEnquiryId || ord.orderId || ord.id;
+      const rmName = ord.assignedRm?.name;
+      const statusText = rmName
+        ? ord.status === 'Completed'
+          ? 'Confirmed'
+          : ord.status === 'In Progress'
+          ? 'RM Assigned · In Progress'
+          : `RM Assigned (${rmName})`
+        : 'Submitted to Admin';
+
+      serverEnquiries.push({
+        id,
+        title: ord.eventType || 'Custom Event Photography',
+        date: ord.eventDate || 'Upcoming Date',
+        location: [ord.venue, ord.city].filter(Boolean).join(', ') || 'Location TBD',
+        status: statusText,
+        badgeClass:
+          ord.status === 'Completed'
+            ? 'bg-success-tint text-on-success-tint'
+            : rmName
+            ? 'bg-accent-tint text-on-accent-tint'
+            : 'bg-warning-tint text-on-warning-tint',
+        rm: rmName || 'Pending Assignment',
+        notes:
+          ord.assignedRm?.note ||
+          ord.notes ||
+          'Submitted from Book Any Event flow.',
+        quoteAmount: ord.budget || 'Pending Quotation',
+        syncedFrom: 'service',
+      });
+    }
+  }
+
+  return { serverEnquiries, serverOrders };
+}
+
+function mergeById(primary, secondary) {
+  const seen = new Map();
+  for (const item of primary) {
+    if (item?.id && !seen.has(item.id)) {
+      seen.set(item.id, item);
+    }
+  }
+  for (const item of secondary) {
+    if (item?.id && !seen.has(item.id)) {
+      seen.set(item.id, item);
+    }
+  }
+  return Array.from(seen.values());
+}
+
+export function readSyncedSnapshot(serverData = null) {
+  const localEnquiries = safeReadJson(ENQUIRIES_KEY, []);
+  const localOrders = safeReadJson(ORDERS_KEY, []);
+  const wishlist = safeReadJson(WISHLIST_KEY, []);
+  const session = safeReadJson(SESSION_KEY, null);
+  let cartCount = 0;
+  try {
+    const rawCart = localStorage.getItem(CART_COUNT_KEY);
+    cartCount = rawCart ? Number(rawCart) || 0 : 0;
+  } catch {
+    cartCount = 0;
+  }
+
+  const safeLocalEnquiries = Array.isArray(localEnquiries) ? localEnquiries : [];
+  const safeLocalOrders = Array.isArray(localOrders) ? localOrders : [];
+
+  const enquiries = serverData?.serverEnquiries?.length
+    ? mergeById(serverData.serverEnquiries, safeLocalEnquiries)
+    : safeLocalEnquiries;
+  const orders = serverData?.serverOrders?.length
+    ? mergeById(serverData.serverOrders, safeLocalOrders)
+    : safeLocalOrders;
+
+  return {
+    enquiries,
+    orders,
+    wishlist: Array.isArray(wishlist) ? wishlist : [],
+    cartCount,
+    session,
+  };
+}
+
+export function useSyncedDashboardData() {
+  const serverDataRef = useRef(null);
+  const [snapshot, setSnapshot] = useState(() => readSyncedSnapshot(null));
+
+  useEffect(() => {
+    let active = true;
+
+    const pullFromServer = async () => {
+      const data = await fetchAdminSyncState();
+      if (!active || !data?.admin?.m9_user_orders) return;
+      const mapped = mapAdminOrdersToCustomerData(data.admin.m9_user_orders);
+      serverDataRef.current = mapped;
+      setSnapshot(readSyncedSnapshot(mapped));
+    };
+
+    const refreshLocal = () => setSnapshot(readSyncedSnapshot(serverDataRef.current));
+
+    pullFromServer();
+    const timer = window.setInterval(pullFromServer, 4000);
+    window.addEventListener('storage', refreshLocal);
+    window.addEventListener('focus', pullFromServer);
+
+    let channel = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel('m9_portal_sync_v1');
+      channel.onmessage = () => pullFromServer();
+    }
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('storage', refreshLocal);
+      window.removeEventListener('focus', pullFromServer);
+      if (channel) channel.close();
+    };
+  }, []);
+
+  return snapshot;
+}
